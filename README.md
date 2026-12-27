@@ -154,10 +154,25 @@ flowchart LR
 
 3. **Search Phase** (WASM):
    - Deserializes the embedded index on first use
-   - Performs fuzzy matching using Levenshtein automaton
-   - Combines results from multiple keywords with score accumulation
+   - Matches each term of the query with the keywords: an equal keyword, a keyword that starts with the term, and, for a term of three or more characters, a keyword one edit away (Levenshtein automaton)
+   - Ranks the documents: first by the number of terms that a document matches closely, then by a score
    - Decompresses matching document strings on demand
    - Returns ranked results as JavaScript objects
+
+### Ranking
+
+A query is split into terms: each word, and the full query, which finds a keyword of two words. The results are in this order:
+
+1. **The number of closely matched terms.** A document that matches each word of the query comes before a document that matches one word many times. A match is close when the keyword is the term, when it is the term and a short ending (`render` and `renders`, not `rendering`), or, for a term of four or more characters, when it is one edit away. A weaker match adds to the score only. So a question in full words, as "how do I enable hot reload", finds the pages on `hot` and `reload`: `do` and `i` start many keywords, and those matches are not close.
+2. **The score.** For each term, a document counts only its best keyword. The score of that keyword depends on three things:
+   - the match: an equal keyword counts more than a keyword that starts with the term, and that counts more than a keyword one edit away;
+   - the source of the keyword: metadata and title words count more than body keywords;
+   - the term: a term that few documents hold counts more than a term that most documents hold.
+3. **The position in the index**, so that the order is always the same.
+
+The score uses integers only, so the native library and the WASM module give the same order.
+
+`docfind_core::search` returns the documents. `docfind_core::search_scored` returns each document with its score and its number of closely matched terms. A score has meaning only inside one search.
 
 ## Dependencies
 

@@ -556,102 +556,255 @@ pub fn build_index_with_config(
 	})
 }
 
+/// A document that a search found, with its score.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+#[derive(Debug)]
+pub struct ScoredDocument {
+	pub document: Document,
+	/// The relevance of the document for the query. A higher score is a
+	/// better match. Compare it only with the scores of the same search: the
+	/// weight of a term depends on the index.
+	pub score: f32,
+	/// The number of terms of the query that the document matched closely:
+	/// with an equal keyword, with a keyword that is the term and a short
+	/// ending, or, for a term of four or more characters, with a keyword one
+	/// edit away. The results are in the order of this number first, and of
+	/// `score` second. A weaker match adds to the score only.
+	pub matched_terms: usize,
+}
+
+/// The quality of an exact match of a term and a keyword. The other
+/// qualities are parts of it.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const EXACT_MATCH: u64 = 1024;
+
+/// The lowest quality of a keyword that starts with the term. A reader
+/// who types the start of a word wants that word, so each prefix match is
+/// better than each edit match.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const PREFIX_MATCH: u64 = 512;
+
+/// The part of the quality of a prefix match that the lengths decide: all
+/// of it when the term is almost the keyword, little of it when the keyword
+/// is much longer.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const PREFIX_LENGTH_SPAN: u64 = 256;
+
+/// The quality of a keyword that is one edit from the term.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const EDIT_MATCH: u64 = 448;
+
+/// The shortest term, in characters, that matches a keyword one edit away.
+/// A shorter term is one edit from too many keywords: `ms` would match
+/// `js`, `m`, and `mss`.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const EDIT_MATCH_MIN_CHARS: usize = 3;
+
+/// The shortest term, in characters, for which a prefix match or an edit
+/// match can be a close match. A shorter term starts too many keywords:
+/// `do` starts `docs`, and `i` starts `index`.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const CLOSE_PREFIX_MIN_CHARS: usize = 3;
+
+/// The shortest term, in characters, for which a keyword one edit away is a
+/// close match. `how` is one edit from `hot` and from `show`.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const CLOSE_EDIT_MIN_CHARS: usize = 4;
+
+/// Whether a keyword of `keyword_len` bytes that starts with a term of
+/// `term_len` bytes and `term_chars` characters is a close match: the term
+/// is two thirds of the keyword or more. `render` is close to `renders`
+/// and not to `rendering`, and `the` is not close to `theme`.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+fn is_close_prefix(term_len: usize, term_chars: usize, keyword_len: usize) -> bool {
+	term_chars >= CLOSE_PREFIX_MIN_CHARS && term_len * 3 >= keyword_len * 2
+}
+
+/// The score that a result shows for one unit of the internal sum: an exact
+/// match of a keyword with the stored score 1, in an index where each
+/// document has that keyword.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+const SCORE_UNIT: f32 = (EXACT_MATCH * 32 * 256) as f32;
+
+/// The weight of the stored score of a keyword in a document: 32 times its
+/// square root. A title word (90) then counts about five times a body
+/// keyword of score 4, not twenty times.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+fn keyword_weight(stored: u8) -> u64 {
+	(u64::from(stored.max(1)) * 1024).isqrt()
+}
+
+/// The weight of a term that `matching` of `total` documents hold: 256
+/// times the fourth root of `total / matching`. A term of few documents
+/// tells more about a document than a term of most documents.
+///
+/// Integers only, as the rest of the score: the order of two results is
+/// then the same on each target, the browser included.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+fn term_weight(total: usize, matching: usize) -> u64 {
+	let total = total.max(matching).max(1) as u64;
+	let matching = matching.max(1) as u64;
+	((total << 32) / matching).isqrt().isqrt()
+}
+
+/// The terms of a query: each word, in lower case and without the
+/// punctuation at its ends, and then the full query, which finds a keyword
+/// of two words and a keyword with punctuation, as `c#`.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+fn query_terms(query: &str) -> Vec<String> {
+	let mut terms: Vec<String> = Vec::new();
+	let words = query.split_whitespace().map(|word| {
+		word
+			.trim_matches(|c: char| !c.is_alphanumeric())
+			.to_lowercase()
+	});
+	for term in words.chain(std::iter::once(query.trim().to_lowercase())) {
+		if !term.is_empty() && !terms.contains(&term) {
+			terms.push(term);
+		}
+	}
+	terms
+}
+
+/// Search the index, and give each result with its score.
+///
+/// A term of the query matches a keyword that is equal to it, that starts
+/// with it, or, for a term of three or more characters, that is one edit
+/// from it. For each term a document counts its best keyword only, so a
+/// term that matches many keywords of a document counts once.
+///
+/// The best results match the most terms closely (see
+/// [`ScoredDocument::matched_terms`]). A question in full words, as "how do
+/// I enable hot reload", then finds the pages on `hot` and `reload`: `do`
+/// and `i` start many keywords, and those matches are not close. Among the
+/// results with the same number, the score decides: an exact match counts
+/// more than a prefix, a prefix more than an edit, a title word more than a
+/// body keyword, and a rare term more than a frequent one.
+#[cfg(any(feature = "wasm", feature = "native", test))]
+pub fn search_scored(
+	index: &Index,
+	query: &str,
+	max_results: usize,
+) -> Result<Vec<ScoredDocument>, Box<dyn std::error::Error>> {
+	use fst::automaton::{Levenshtein, Str};
+	use fst::{Automaton, IntoStreamer, Streamer};
+
+	let map = fst::Map::new(&index.fst)?;
+	let total_documents = index.document_strings.len() / 4;
+
+	// document -> (terms matched closely, sum of the term contributions)
+	let mut documents: HashMap<usize, (usize, u64)> = HashMap::new();
+
+	for term in query_terms(query) {
+		let term_chars = term.chars().count();
+		// keyword -> (quality of its match with the term, close match)
+		let mut matched: HashMap<u64, (u64, bool)> = HashMap::new();
+
+		let mut stream = map
+			.search(Str::new(term.as_str()).starts_with())
+			.into_stream();
+		while let Some((keyword, keyword_index)) = stream.next() {
+			let entry = if keyword.len() == term.len() {
+				(EXACT_MATCH, true)
+			} else {
+				(
+					PREFIX_MATCH + PREFIX_LENGTH_SPAN * term.len() as u64 / keyword.len() as u64,
+					is_close_prefix(term.len(), term_chars, keyword.len()),
+				)
+			};
+			matched.insert(keyword_index, entry);
+		}
+
+		if term_chars >= EDIT_MATCH_MIN_CHARS {
+			let close = term_chars >= CLOSE_EDIT_MIN_CHARS;
+			let edits = Levenshtein::new(term.as_str(), 1)?;
+			let mut stream = map.search(edits).into_stream();
+			while let Some((_, keyword_index)) = stream.next() {
+				let entry = matched.entry(keyword_index).or_insert((0, false));
+				entry.0 = entry.0.max(EDIT_MATCH);
+				entry.1 |= close;
+			}
+		}
+
+		// For each document: its best keyword of this term, and whether one
+		// of its keywords is a close match.
+		let mut best: HashMap<usize, (u64, bool)> = HashMap::new();
+		for (keyword_index, (quality, close)) in matched {
+			for (document_index, stored) in &index.keyword_to_documents[keyword_index as usize] {
+				let contribution = quality * keyword_weight(*stored);
+				let entry = best.entry(*document_index).or_insert((0, false));
+				entry.0 = entry.0.max(contribution);
+				entry.1 |= close;
+			}
+		}
+
+		let weight = term_weight(total_documents, best.len());
+		for (document_index, (contribution, close)) in best {
+			let entry = documents.entry(document_index).or_insert((0, 0));
+			entry.0 += usize::from(close);
+			entry.1 += contribution * weight;
+		}
+	}
+
+	// The most closely matched terms first, then the score, then the position
+	// in the index, so the order is total.
+	let mut documents: Vec<(usize, usize, u64)> = documents
+		.into_iter()
+		.map(|(document_index, (terms, score))| (document_index, terms, score))
+		.collect();
+	documents.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+	documents.truncate(max_results);
+
+	let mut result: Vec<ScoredDocument> = Vec::new();
+
+	for (document_index, matched_terms, score) in documents {
+		let title = index
+			.document_strings
+			.get(document_index * 4)
+			.ok_or("Failed to get document title")?;
+		let category = index
+			.document_strings
+			.get(document_index * 4 + 1)
+			.ok_or("Failed to get document category")?;
+		let href = index
+			.document_strings
+			.get(document_index * 4 + 2)
+			.ok_or("Failed to get document href")?;
+		let body = index
+			.document_strings
+			.get(document_index * 4 + 3)
+			.ok_or("Failed to get document body")?;
+
+		result.push(ScoredDocument {
+			document: Document {
+				title,
+				category,
+				href,
+				body,
+				keywords: None,
+				language: None,
+			},
+			score: score as f32 / SCORE_UNIT,
+			matched_terms,
+		});
+	}
+
+	Ok(result)
+}
+
+/// Search the index: the documents of [`search_scored`], the best first.
 #[cfg(any(feature = "wasm", feature = "native", test))]
 pub fn search(
 	index: &Index,
 	query: &str,
 	max_results: usize,
 ) -> Result<Vec<Document>, Box<dyn std::error::Error>> {
-	use fst::automaton::Levenshtein;
-	use fst::map::OpBuilder;
-	use fst::{Automaton, Streamer};
-	use std::collections::HashSet;
-
-	let map = fst::Map::new(&index.fst)?;
-
-	let mut query_words: HashSet<String> = query
-		.split_whitespace()
-		.map(|w| {
-			w.trim_matches(|c: char| !c.is_alphanumeric())
-				.to_lowercase()
-		})
-		.filter(|w| !w.is_empty())
-		.collect();
-
-	query_words.insert(query.to_lowercase());
-
-	let mut keywords: Vec<(String, u64)> = Vec::new();
-
-	for query_word in query_words {
-		use fst::automaton::Str;
-
-		let lev = Levenshtein::new(query_word.as_str(), 1)?;
-		let prefix = Str::new(query_word.as_str()).starts_with();
-
-		let mut op = OpBuilder::new()
-			.add(map.search(lev))
-			.add(map.search(prefix))
-			.union();
-
-		while let Some((keyword, indexed_value)) = op.next() {
-			let keyword_str = String::from_utf8(keyword.to_vec())?;
-			let score = indexed_value.to_vec().get(0).unwrap().value;
-			keywords.push((keyword_str, score));
-		}
-	}
-
-	// Sort keywords by length (shorter first)
-	keywords.sort_by_key(|(kw, _)| kw.len());
-
-	let mut documents: HashMap<usize, u8> = HashMap::new();
-
-	for (_, keyword_index) in keywords {
-		let documents_matching_keyword = &index.keyword_to_documents[keyword_index as usize];
-
-		for (document_index, score) in documents_matching_keyword {
-			let entry = documents.entry(*document_index).or_insert(0);
-			*entry = entry.saturating_add(*score);
-		}
-	}
-
-	// sort documents by score (descending), then by document index (ascending) for stable ordering
-	let mut documents: Vec<(usize, u8)> = documents.into_iter().collect();
-	documents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-	documents.truncate(max_results);
-
-	let mut result: Vec<Document> = Vec::new();
-
-	for (document_index, _score) in documents {
-		let title = index
-			.document_strings
-			.get(document_index * 4)
-			.ok_or_else(|| "Failed to get document title")?;
-		let category = index
-			.document_strings
-			.get(document_index * 4 + 1)
-			.ok_or_else(|| "Failed to get document category")?;
-		let href = index
-			.document_strings
-			.get(document_index * 4 + 2)
-			.ok_or_else(|| "Failed to get document href")?;
-		let body = index
-			.document_strings
-			.get(document_index * 4 + 3)
-			.ok_or_else(|| "Failed to get document body")?;
-
-		let document = Document {
-			title,
-			category,
-			href,
-			body,
-			keywords: None,
-			language: None,
-		};
-
-		result.push(document);
-	}
-
-	Ok(result)
+	Ok(
+		search_scored(index, query, max_results)?
+			.into_iter()
+			.map(|scored| scored.document)
+			.collect(),
+	)
 }
 
 #[cfg(test)]
