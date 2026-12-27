@@ -1521,11 +1521,23 @@ mod tests {
 
 	// The bytes the index had before the keyword extraction moved to a thread
 	// pool: main at b87e9a5 builds the same.
+	//
+	// The value depends on the pointer width of the machine that builds the
+	// index. `fsst-rs` selects its training sample with a 64-bit number that
+	// it reduces to the pointer width, so a 32-bit target, as WebAssembly,
+	// selects other lines and trains another dictionary. Each index is
+	// correct, and each target reads the index of the other: the index
+	// carries its dictionary. A site builds its index on its host, so the
+	// 64-bit value is the one that a release ships.
+	#[cfg(target_pointer_width = "64")]
 	const GOLDEN: (usize, u64) = (29169, 4303284678455826727);
+	#[cfg(target_pointer_width = "32")]
+	const GOLDEN: (usize, u64) = (29502, 12909220300268206126);
 
 	/// CI runs this with and without the `parallel` feature, so both builds
 	/// must produce these bytes. A change to the extraction that changes the
-	/// index on purpose updates the value here.
+	/// index on purpose updates the values here: run the test on a 64-bit
+	/// host and on a 32-bit target (`cargo test --target wasm32-wasip1`).
 	#[test]
 	fn the_index_bytes_match_the_committed_hash() {
 		let bytes = build_index(many_documents()).unwrap().to_bytes().unwrap();
