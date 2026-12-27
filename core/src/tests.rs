@@ -1521,14 +1521,257 @@ mod tests {
 
 	// The bytes the index had before the keyword extraction moved to a thread
 	// pool: main at b87e9a5 builds the same.
+	//
+	// The value depends on the pointer width of the machine that builds the
+	// index. `fsst-rs` selects its training sample with a 64-bit number that
+	// it reduces to the pointer width, so a 32-bit target, as WebAssembly,
+	// selects other lines and trains another dictionary. Each index is
+	// correct, and each target reads the index of the other: the index
+	// carries its dictionary. A site builds its index on its host, so the
+	// 64-bit value is the one that a release ships.
+	#[cfg(target_pointer_width = "64")]
 	const GOLDEN: (usize, u64) = (29169, 4303284678455826727);
+	#[cfg(target_pointer_width = "32")]
+	const GOLDEN: (usize, u64) = (29502, 12909220300268206126);
 
 	/// CI runs this with and without the `parallel` feature, so both builds
 	/// must produce these bytes. A change to the extraction that changes the
-	/// index on purpose updates the value here.
+	/// index on purpose updates the values here: run the test on a 64-bit
+	/// host and on a 32-bit target (`cargo test --target wasm32-wasip1`).
 	#[test]
 	fn the_index_bytes_match_the_committed_hash() {
 		let bytes = build_index(many_documents()).unwrap().to_bytes().unwrap();
 		assert_eq!((bytes.len(), fnv1a(&bytes)), GOLDEN);
+	}
+
+	// ========================================================================
+	// The order of the results
+	// ========================================================================
+
+	/// An index of `documents` documents with the hrefs `/0`, `/1`, and so
+	/// on, where each entry of `keywords` gives a keyword and its
+	/// `(document, stored score)` pairs.
+	fn ranking_index(documents: usize, keywords: &[(&str, &[(usize, u8)])]) -> Index {
+		let mut strings: Vec<String> = Vec::new();
+		for document in 0..documents {
+			strings.push(format!("Document {document}"));
+			strings.push("Docs".to_string());
+			strings.push(format!("/{document}"));
+			strings.push(String::new());
+		}
+		let mut keywords: Vec<(&str, &[(usize, u8)])> = keywords.to_vec();
+		keywords.sort_by_key(|(keyword, _)| *keyword);
+		let mut fst_builder = fst::MapBuilder::memory();
+		let mut keyword_to_documents = Vec::new();
+		for (position, (keyword, entries)) in keywords.iter().enumerate() {
+			fst_builder.insert(keyword, position as u64).unwrap();
+			keyword_to_documents.push(entries.to_vec());
+		}
+		Index {
+			fst: fst_builder.into_inner().unwrap(),
+			document_strings: FsstStrVec::from_strings(&strings),
+			keyword_to_documents,
+		}
+	}
+
+	/// The sum of a document had one byte and stopped at 255. Three title
+	/// words reached it, and so did four, and the position in the index
+	/// then decided the order.
+	#[test]
+	fn a_score_has_no_upper_limit() {
+		let index = ranking_index(
+			2,
+			&[
+				("alpha", &[(0, 90), (1, 90)]),
+				("bravo", &[(0, 90), (1, 90)]),
+				("charlie", &[(0, 90), (1, 90)]),
+				("delta", &[(1, 90)]),
+			],
+		);
+		let results = crate::search_scored(&index, "alpha bravo charlie delta", 10).unwrap();
+		assert_eq!(results[0].document.href, "/1", "four words beat three");
+		assert_eq!(results[0].matched_terms, 4);
+		assert_eq!(results[1].matched_terms, 3);
+		assert!(results[0].score > results[1].score);
+	}
+
+	/// A document counted each keyword that a term matched. A short term
+	/// starts many keywords, so a document with many of them won against a
+	/// document with the word itself.
+	#[test]
+	fn a_term_counts_once_for_a_document() {
+		let index = ranking_index(
+			2,
+			&[
+				("save", &[(1, 4)]),
+				("saved", &[(0, 4)]),
+				("saves", &[(0, 4)]),
+				("saving", &[(0, 4)]),
+				("savings", &[(0, 4)]),
+			],
+		);
+		assert_eq!(hrefs(&index, "save"), ["/1", "/0"]);
+	}
+
+	/// A term of two characters matched each keyword one edit away: `ms`
+	/// found `js`. It matches now only a keyword that starts with it.
+	#[test]
+	fn a_short_term_matches_no_keyword_one_edit_away() {
+		let index = ranking_index(
+			3,
+			&[("js", &[(0, 90)]), ("ms", &[(1, 4)]), ("msg", &[(2, 4)])],
+		);
+		assert_eq!(hrefs(&index, "ms"), ["/1", "/2"]);
+		// A term of three characters accepts one edit: `msx` is one edit
+		// from `ms` and from `msg`, and two edits from `js`.
+		assert_eq!(hrefs(&index, "msx"), ["/1", "/2"]);
+	}
+
+	/// A term of many documents and a term of one document counted the
+	/// same. With equal stored scores, the document of the rare term wins.
+	#[test]
+	fn a_rare_term_counts_more_than_a_frequent_term() {
+		let frequent: Vec<(usize, u8)> = (0..40).map(|document| (document, 4)).collect();
+		let mut also_frequent = frequent.clone();
+		also_frequent.retain(|(document, _)| *document != 7);
+		let index = ranking_index(
+			40,
+			&[
+				("guide", &also_frequent),
+				("page", &frequent),
+				("wasmtime", &[(7, 4)]),
+			],
+		);
+		// Document 7 matches `page` and `wasmtime`. Each other document
+		// matches `page` and `guide`. All match two terms of three.
+		let results = crate::search_scored(&index, "page guide wasmtime", 3).unwrap();
+		assert_eq!(results[0].document.href, "/7");
+		assert_eq!(results[0].matched_terms, results[1].matched_terms);
+	}
+
+	/// A document that matched one term with a high score won against a
+	/// document that matched each term of the query.
+	#[test]
+	fn the_number_of_matched_terms_comes_first() {
+		let index = ranking_index(
+			2,
+			&[
+				("admin", &[(0, 100)]),
+				("budget", &[(1, 2)]),
+				("save", &[(1, 2)]),
+			],
+		);
+		// The full query is a term too, and no keyword matches it.
+		let results = crate::search_scored(&index, "admin save budget", 10).unwrap();
+		assert_eq!(results[0].document.href, "/1");
+		assert_eq!(results[0].matched_terms, 2);
+		assert_eq!(results[1].document.href, "/0");
+		assert_eq!(results[1].matched_terms, 1);
+		assert!(
+			results[1].score > results[0].score,
+			"the score alone would turn the order"
+		);
+	}
+
+	/// An exact match counts more than a prefix, a prefix of a short keyword
+	/// more than a prefix of a long one, and each prefix more than an edit.
+	#[test]
+	fn an_exact_match_beats_a_prefix_and_an_edit() {
+		let index = ranking_index(
+			4,
+			&[
+				("render", &[(2, 4)]),
+				("rendering", &[(0, 4)]),
+				("renders", &[(1, 4)]),
+				("vender", &[(3, 4)]),
+			],
+		);
+		assert_eq!(hrefs(&index, "render"), ["/2", "/1", "/0", "/3"]);
+	}
+
+	/// `search` gives the documents of `search_scored` in the same order,
+	/// and a score is the same for each run.
+	#[test]
+	fn search_and_search_scored_agree() {
+		let index = build_index(many_documents()).unwrap();
+		for query in ["document", "search engine", "rust wasm index", "c#"] {
+			let scored = crate::search_scored(&index, query, 10).unwrap();
+			let plain: Vec<String> = search(&index, query, 10)
+				.unwrap()
+				.into_iter()
+				.map(|document| document.href)
+				.collect();
+			let from_scored: Vec<String> = scored.iter().map(|hit| hit.document.href.clone()).collect();
+			assert_eq!(plain, from_scored, "{query}");
+			let again = crate::search_scored(&index, query, 10).unwrap();
+			let scores = |hits: &[crate::ScoredDocument]| -> Vec<(usize, u32)> {
+				hits
+					.iter()
+					.map(|hit| (hit.matched_terms, hit.score.to_bits()))
+					.collect()
+			};
+			assert_eq!(scores(&scored), scores(&again), "{query}");
+			for pair in scored.windows(2) {
+				assert!(
+					pair[0].matched_terms > pair[1].matched_terms
+						|| (pair[0].matched_terms == pair[1].matched_terms && pair[0].score >= pair[1].score),
+					"{query}: the results are in order"
+				);
+			}
+		}
+	}
+
+	/// A short word of a question starts many keywords: `do` starts `docs`,
+	/// and `i` starts `index`. Those matches counted as matched terms, so a
+	/// page with such keywords came before the page on the topic.
+	#[test]
+	fn a_weak_match_adds_to_the_score_and_not_to_the_matched_terms() {
+		let index = ranking_index(
+			2,
+			&[
+				("docs", &[(0, 90)]),
+				("enabled", &[(0, 90)]),
+				("hot", &[(0, 4), (1, 4)]),
+				("index", &[(0, 90)]),
+				("reload", &[(1, 4)]),
+				("theme", &[(0, 90)]),
+			],
+		);
+		let results = crate::search_scored(&index, "do I enable the hot reload", 10).unwrap();
+		// Document 0: `hot`, and `enable` with the short ending of
+		// `enabled`. `do`, `i`, and `the` start its other keywords.
+		// Document 1: `hot` and `reload`.
+		assert_eq!(results[0].matched_terms, 2);
+		assert_eq!(results[1].matched_terms, 2);
+		assert_eq!(
+			results[0].document.href, "/0",
+			"the weak matches add to the score"
+		);
+
+		let results = crate::search_scored(&index, "do I the hot reload", 10).unwrap();
+		assert_eq!(
+			results[0].document.href, "/1",
+			"two terms, against one term"
+		);
+		assert_eq!(results[0].matched_terms, 2);
+		assert_eq!(results[1].matched_terms, 1);
+		assert!(results[1].score > results[0].score);
+	}
+
+	/// A term of three characters is one edit from many words: `how` from
+	/// `hot`. Such a match is not a close match. A term of four characters
+	/// with one wrong letter is.
+	#[test]
+	fn an_edit_of_a_short_term_is_not_a_close_match() {
+		let index = ranking_index(2, &[("hot", &[(0, 4)]), ("template", &[(1, 4)])]);
+		let results = crate::search_scored(&index, "how", 10).unwrap();
+		assert_eq!(
+			results[0].document.href, "/0",
+			"the document is still found"
+		);
+		assert_eq!(results[0].matched_terms, 0);
+		let results = crate::search_scored(&index, "templete", 10).unwrap();
+		assert_eq!(results[0].document.href, "/1");
+		assert_eq!(results[0].matched_terms, 1);
 	}
 }
