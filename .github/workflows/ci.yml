@@ -31,6 +31,16 @@ jobs:
       run: cargo test --features parallel
       working-directory: core
 
+    # A browser is a 32-bit target. The scores and the index hash have
+    # committed values for it, and this step checks them.
+    - name: Test on a 32-bit target
+      run: |
+        rustup target add wasm32-wasip1
+        cargo test --target wasm32-wasip1 -- --test-threads 1
+      working-directory: core
+      env:
+        CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.mjs
+
   build:
     needs: test
     strategy:
