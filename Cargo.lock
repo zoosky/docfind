@@ -65,7 +65,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "docfind"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "docfind_core",
  "serde_json",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "docfind-wasm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "docfind_core",
  "serde-wasm-bindgen",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "docfind_core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsst-rs",
  "fst",

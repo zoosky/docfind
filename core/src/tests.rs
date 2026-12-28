@@ -1,6 +1,6 @@
 mod tests {
 	use crate::Index;
-	use crate::{Document, FsstStrVec};
+	use crate::{Document, FsstStrVec, Place, Posting};
 	use crate::{build_index, search};
 
 	// ========================================================================
@@ -910,10 +910,11 @@ mod tests {
 			"This is the third document.",
 		]);
 
-		let keyword_to_documents: Vec<Vec<(usize, u8)>> = vec![
-			vec![(1, 1)],          // "language" appears in doc 1
-			vec![(0, 10), (2, 4)], // "programming" appears in doc 0 and 2
-			vec![(0, 5), (1, 3)],  // "rust" appears in doc 0 and 1
+		let entry = |document, stored| Posting::new(document, stored, 1, Place::Body);
+		let keyword_to_documents: Vec<Vec<Posting>> = vec![
+			vec![entry(1, 1)],               // "language" appears in doc 1
+			vec![entry(0, 10), entry(2, 4)], // "programming" appears in doc 0 and 2
+			vec![entry(0, 5), entry(1, 3)],  // "rust" appears in doc 0 and 1
 		];
 
 		let mut fst_builder = fst::MapBuilder::memory();
@@ -926,6 +927,7 @@ mod tests {
 			fst,
 			document_strings,
 			keyword_to_documents,
+			document_lengths: vec![5; 3],
 		};
 
 		let results = search(&index, "lamguage", 10)?;
@@ -1476,7 +1478,7 @@ mod tests {
 		let shared = map.get("shared").expect("a title word is a keyword") as usize;
 		let documents: Vec<usize> = index.keyword_to_documents[shared]
 			.iter()
-			.map(|(document, _)| *document)
+			.map(|posting| posting.document)
 			.collect();
 		assert_eq!(documents, (0..300).collect::<Vec<_>>());
 	}
@@ -1507,8 +1509,8 @@ mod tests {
 		let index = build_index(vec![doc("Alpha"), doc("Bravo")]).unwrap();
 		let map = fst::Map::new(&index.fst).unwrap();
 		let entries = |word: &str| index.keyword_to_documents[map.get(word).unwrap() as usize].clone();
-		assert_eq!(entries("alpha"), vec![(0, 90)]);
-		assert_eq!(entries("bravo"), vec![(1, 90)]);
+		assert_eq!(entries("alpha"), vec![Posting::new(0, 90, 0, Place::Title)]);
+		assert_eq!(entries("bravo"), vec![Posting::new(1, 90, 0, Place::Title)]);
 	}
 
 	/// FNV-1a, a hash with a fixed definition, so a committed value holds
@@ -1519,8 +1521,8 @@ mod tests {
 		})
 	}
 
-	// The bytes the index had before the keyword extraction moved to a thread
-	// pool: main at b87e9a5 builds the same.
+	// The bytes of the index in the format with the counts and the lengths.
+	// The extraction on a thread pool builds the same bytes.
 	//
 	// The value depends on the pointer width of the machine that builds the
 	// index. `fsst-rs` selects its training sample with a 64-bit number that
@@ -1530,14 +1532,14 @@ mod tests {
 	// carries its dictionary. A site builds its index on its host, so the
 	// 64-bit value is the one that a release ships.
 	#[cfg(target_pointer_width = "64")]
-	const GOLDEN: (usize, u64) = (29169, 4303284678455826727);
+	const GOLDEN: (usize, u64) = (34881, 14403891806542806480);
 	#[cfg(target_pointer_width = "32")]
-	const GOLDEN: (usize, u64) = (29502, 12909220300268206126);
+	const GOLDEN: (usize, u64) = (35214, 9992158203435289163);
 
 	/// CI runs this with and without the `parallel` feature, so both builds
 	/// must produce these bytes. A change to the extraction that changes the
 	/// index on purpose updates the values here: run the test on a 64-bit
-	/// host and on a 32-bit target (`cargo test --target wasm32-wasip1`).
+	/// host and on a 32-bit target (see `scripts/wasi-test-runner.mjs`).
 	#[test]
 	fn the_index_bytes_match_the_committed_hash() {
 		let bytes = build_index(many_documents()).unwrap().to_bytes().unwrap();
@@ -1548,9 +1550,20 @@ mod tests {
 	// The order of the results
 	// ========================================================================
 
+	/// An entry as the index builds it for a `(document, stored score)`
+	/// pair: one occurrence in the body, and the place that the score tells.
+	fn posting((document, stored): (usize, u8)) -> Posting {
+		let place = match stored {
+			100.. => Place::Explicit,
+			90.. => Place::Title,
+			_ => Place::Body,
+		};
+		Posting::new(document, stored, 1, place)
+	}
+
 	/// An index of `documents` documents with the hrefs `/0`, `/1`, and so
 	/// on, where each entry of `keywords` gives a keyword and its
-	/// `(document, stored score)` pairs.
+	/// `(document, stored score)` pairs. Each document has 10 words.
 	fn ranking_index(documents: usize, keywords: &[(&str, &[(usize, u8)])]) -> Index {
 		let mut strings: Vec<String> = Vec::new();
 		for document in 0..documents {
@@ -1565,12 +1578,13 @@ mod tests {
 		let mut keyword_to_documents = Vec::new();
 		for (position, (keyword, entries)) in keywords.iter().enumerate() {
 			fst_builder.insert(keyword, position as u64).unwrap();
-			keyword_to_documents.push(entries.to_vec());
+			keyword_to_documents.push(entries.iter().map(|entry| posting(*entry)).collect());
 		}
 		Index {
 			fst: fst_builder.into_inner().unwrap(),
 			document_strings: FsstStrVec::from_strings(&strings),
 			keyword_to_documents,
+			document_lengths: vec![10; documents],
 		}
 	}
 
@@ -1774,4 +1788,477 @@ mod tests {
 		assert_eq!(results[0].document.href, "/1");
 		assert_eq!(results[0].matched_terms, 1);
 	}
+
+	// ========================================================================
+	// The format of the index
+	// ========================================================================
+
+	/// The index before the counts: no mark, and an entry of two values.
+	#[derive(serde::Serialize, serde::Deserialize)]
+	struct FirstFormat {
+		fst: Vec<u8>,
+		document_strings: FsstStrVec,
+		keyword_to_documents: Vec<Vec<(usize, u8)>>,
+	}
+
+	/// A site can have an index of one version and a search of another: an
+	/// old file from a cache, or a new file with an old program. Each side
+	/// must stop, not search in bytes that it reads wrongly.
+	#[test]
+	fn the_two_formats_of_the_index_refuse_each_other() {
+		for documents in [many_documents(), vec![page("/one", "One", "A short body.")]] {
+			let index = build_index(documents).unwrap();
+			let new_bytes = index.to_bytes().unwrap();
+			assert!(Index::from_bytes(&new_bytes).is_ok());
+			assert!(
+				postcard::from_bytes::<FirstFormat>(&new_bytes).is_err(),
+				"a decoder of the first format stops at the mark"
+			);
+
+			let old_bytes = postcard::to_allocvec(&FirstFormat {
+				fst: index.fst.clone(),
+				document_strings: index.document_strings.clone(),
+				keyword_to_documents: index
+					.keyword_to_documents
+					.iter()
+					.map(|entries| entries.iter().map(|e| (e.document, e.stored)).collect())
+					.collect(),
+			})
+			.unwrap();
+			let error = Index::from_bytes(&old_bytes).unwrap_err().to_string();
+			assert!(error.contains("another format"), "{error}");
+		}
+		assert!(Index::from_bytes(&[]).is_err());
+		assert!(Index::from_bytes(b"not an index").is_err());
+	}
+
+	/// The index holds one length for each document. Bytes that do not are
+	/// damaged, and a search in them would read a wrong length.
+	#[test]
+	fn an_index_without_a_length_for_each_document_is_refused() {
+		let mut index = build_index(vec![page("/one", "One", "A short body.")]).unwrap();
+		index.document_lengths.clear();
+		let bytes = index.to_bytes().unwrap();
+		let error = Index::from_bytes(&bytes).unwrap_err().to_string();
+		assert!(error.contains("damaged"), "{error}");
+	}
+
+	// ========================================================================
+	// The counts, the lengths, and the full-text index
+	// ========================================================================
+
+	fn entries_of(index: &Index, keyword: &str) -> Vec<Posting> {
+		let map = fst::Map::new(&index.fst).unwrap();
+		match map.get(keyword) {
+			Some(position) => index.keyword_to_documents[position as usize].clone(),
+			None => Vec::new(),
+		}
+	}
+
+	fn full_text(split_names: bool) -> crate::IndexConfig {
+		crate::IndexConfig {
+			full_text: true,
+			split_names,
+			..crate::IndexConfig::default()
+		}
+	}
+
+	#[test]
+	fn the_index_counts_each_keyword_and_the_words_of_each_body() {
+		let mut document = page(
+			"/cache",
+			"Cache guide",
+			"The cache holds each page. A cold cache is slow. Clear the page cache with care.",
+		);
+		document.keywords = Some(vec!["Caching".to_string()]);
+		let index = build_index(vec![document, page("/empty", "Empty", "")]).unwrap();
+
+		assert_eq!(index.document_lengths, vec![16, 0]);
+		assert_eq!(index.document_count(), 2);
+		assert_eq!(
+			entries_of(&index, "cache"),
+			vec![Posting::new(0, 90, 3, Place::Title)],
+			"a title word has the count of the body"
+		);
+		assert_eq!(
+			entries_of(&index, "guide"),
+			vec![Posting::new(0, 90, 0, Place::Title)]
+		);
+		assert_eq!(
+			entries_of(&index, "caching"),
+			vec![Posting::new(0, 100, 0, Place::Explicit)]
+		);
+		let page_cache = entries_of(&index, "page cache");
+		assert_eq!(page_cache.len(), 1, "RAKE keeps the pair");
+		assert_eq!(page_cache[0].count(), 1, "a pair has a count too");
+		assert_eq!(page_cache[0].place(), Place::Body);
+		assert_eq!(entries_of(&index, "page")[0].count(), 2);
+	}
+
+	/// A page of many words: the budgets keep 20 single words, and a search
+	/// for another word of the body found nothing.
+	#[test]
+	fn a_full_text_index_holds_each_word_of_a_body() {
+		let words: Vec<String> = (0..60).map(|i| format!("word{i:02} filler")).collect();
+		let body = format!(
+			"{}. The zebra is last, and the zebra is here.",
+			words.join(". ")
+		);
+		let documents = || vec![page("/long", "Long page", &body)];
+
+		let keywords = build_index(documents()).unwrap();
+		assert!(entries_of(&keywords, "zebra").is_empty());
+
+		let index = crate::build_index_with_config(documents(), &full_text(false)).unwrap();
+		let zebra = entries_of(&index, "zebra");
+		assert_eq!(zebra, vec![Posting::new(0, 1, 2, Place::Body)]);
+		assert!(!entries_of(&index, "word59").is_empty());
+		assert!(
+			entries_of(&index, "the").is_empty(),
+			"a stop word stays out"
+		);
+		assert_eq!(index.document_lengths, keywords.document_lengths);
+		assert!(index.keyword_count() > keywords.keyword_count());
+		assert_eq!(hrefs(&index, "zebra"), ["/long"]);
+	}
+
+	/// A reader searches for the last part of a config key, or for a file
+	/// name without its path.
+	#[test]
+	fn a_full_text_index_can_hold_the_parts_of_a_name() {
+		let documents = || {
+			vec![page(
+				"/config",
+				"Settings",
+				"Set auth.session.state_file first. Then read docs/guides/setup.md and auth.session.state_file again.",
+			)]
+		};
+		let whole = crate::build_index_with_config(documents(), &full_text(false)).unwrap();
+		assert!(!entries_of(&whole, "auth.session.state_file").is_empty());
+		assert!(entries_of(&whole, "state_file").is_empty());
+
+		let index = crate::build_index_with_config(documents(), &full_text(true)).unwrap();
+		assert_eq!(entries_of(&index, "auth.session.state_file")[0].count(), 2);
+		assert_eq!(entries_of(&index, "state_file")[0].count(), 2);
+		assert_eq!(entries_of(&index, "session")[0].count(), 2);
+		assert_eq!(entries_of(&index, "setup.md")[0].count(), 1);
+		assert_eq!(entries_of(&index, "setup")[0].count(), 1);
+		assert_eq!(entries_of(&index, "guides")[0].count(), 1);
+		assert!(
+			entries_of(&index, "state").is_empty(),
+			"an underscore does not divide a name"
+		);
+		assert_eq!(
+			index.document_lengths, whole.document_lengths,
+			"a part of a name is not one more word of the body"
+		);
+
+		// The option does nothing without a full-text index: the count of
+		// `setup` does not read the part of the path.
+		let documents = || {
+			vec![page(
+				"/setup",
+				"Setup",
+				"Run the setup first. Then read docs/setup.md.",
+			)]
+		};
+		let keywords = crate::build_index_with_config(
+			documents(),
+			&crate::IndexConfig {
+				split_names: true,
+				..crate::IndexConfig::default()
+			},
+		)
+		.unwrap();
+		let plain = build_index(documents()).unwrap();
+		assert_eq!(entries_of(&plain, "setup")[0].count(), 1);
+		assert_eq!(keywords.to_bytes().unwrap(), plain.to_bytes().unwrap());
+	}
+
+	// ========================================================================
+	// The BM25 order
+	// ========================================================================
+
+	use crate::Ranking;
+
+	/// An index with the hrefs `/0`, `/1`, and so on, where `lengths` gives
+	/// the words of each document, and each entry of `keywords` gives a
+	/// keyword and its `(document, count, place)` values.
+	fn counted_index(lengths: &[u32], keywords: &[(&str, &[(usize, u32, Place)])]) -> Index {
+		let stored = |place| match place {
+			Place::Explicit => 100,
+			Place::Title => 90,
+			Place::Body => 4,
+		};
+		let mut index = ranking_index(lengths.len(), &[]);
+		let mut keywords = keywords.to_vec();
+		keywords.sort_by_key(|(keyword, _)| *keyword);
+		let mut fst_builder = fst::MapBuilder::memory();
+		for (position, (keyword, entries)) in keywords.iter().enumerate() {
+			fst_builder.insert(keyword, position as u64).unwrap();
+			index.keyword_to_documents.push(
+				entries
+					.iter()
+					.map(|(document, count, place)| Posting::new(*document, stored(*place), *count, *place))
+					.collect(),
+			);
+		}
+		index.fst = fst_builder.into_inner().unwrap();
+		index.document_lengths = lengths.to_vec();
+		index
+	}
+
+	fn bm25(index: &Index, query: &str) -> Vec<String> {
+		crate::search_ranked(index, query, 20, Ranking::Bm25)
+			.unwrap()
+			.into_iter()
+			.map(|hit| hit.document.href)
+			.collect()
+	}
+
+	/// The numbers of the score are integers, so that a browser and a
+	/// server give the same order. These values hold on each target.
+	#[test]
+	fn the_bm25_numbers_are_exact_integers() {
+		assert_eq!(crate::log2_fixed(1 << 32), 0);
+		assert_eq!(crate::log2_fixed(2 << 32), 1 << 16);
+		assert_eq!(crate::log2_fixed(3 << 32), 103_872, "1.58496 of 65536");
+		assert_eq!(crate::log2_fixed(1000 << 32), 653_117, "9.96578 of 65536");
+		assert_eq!(crate::log2_fixed(0), 0, "below 1 reads as 1");
+
+		assert_eq!(crate::length_ratio(100, 1000, 10), 1024, "the mean length");
+		assert_eq!(crate::length_ratio(50, 1000, 10), 512);
+		assert_eq!(crate::length_ratio(0, 0, 0), 0);
+
+		// One occurrence at the mean length is 1, apart from the rounding.
+		let one = crate::bm25_value(1, 1024);
+		assert_eq!(one, 65_559);
+		assert_eq!(crate::bm25_value(0, 1024), 1 << 16, "no count is one match");
+		assert!(crate::bm25_value(2, 1024) > one);
+		assert!(crate::bm25_value(1, 512) > one, "a short document");
+		assert!(crate::bm25_value(1, 4096) < one, "a long document");
+		assert!(crate::bm25_value(u64::MAX, 1024) <= 22 * (1 << 16) / 10);
+		assert!(crate::bm25_value(1, u64::from(u32::MAX) << 14) < one);
+
+		assert_eq!(crate::bm25_term_weight(4, 1), 113_833, "log2 of 10 / 3");
+		assert!(crate::bm25_term_weight(4, 4) > 0);
+		assert!(crate::bm25_term_weight(usize::MAX, 1) > crate::bm25_term_weight(1 << 20, 1));
+		assert_eq!(crate::bm25_term_weight(0, 0), crate::bm25_term_weight(1, 1));
+	}
+
+	#[test]
+	fn a_higher_count_and_a_shorter_document_come_first() {
+		let index = counted_index(
+			&[100, 100, 20, 100],
+			&[
+				("cache", &[(0, 1, Place::Body), (1, 5, Place::Body)]),
+				("render", &[(2, 2, Place::Body), (3, 2, Place::Body)]),
+			],
+		);
+		assert_eq!(bm25(&index, "cache"), ["/1", "/0"]);
+		assert_eq!(bm25(&index, "render"), ["/2", "/3"]);
+		// The order of the keyword ranking does not read the counts.
+		assert_eq!(hrefs(&index, "cache"), ["/0", "/1"]);
+	}
+
+	/// A title word counts more than a word in passing, and an explicit
+	/// keyword more than a title word: the author selected it.
+	#[test]
+	fn an_explicit_keyword_beats_a_title_word_and_a_title_word_a_body_word() {
+		let index = counted_index(
+			&[50, 50, 50],
+			&[(
+				"deploy",
+				&[
+					(0, 2, Place::Body),
+					(1, 0, Place::Title),
+					(2, 0, Place::Explicit),
+				],
+			)],
+		);
+		assert_eq!(bm25(&index, "deploy"), ["/2", "/1", "/0"]);
+	}
+
+	/// A place does not win against each count: the page that is on the
+	/// topic through its full body comes before a page with the word in
+	/// its title and nowhere else.
+	#[test]
+	fn many_occurrences_beat_a_title_word() {
+		let index = counted_index(
+			&[50, 50],
+			&[("deploy", &[(0, 0, Place::Title), (1, 12, Place::Body)])],
+		);
+		assert_eq!(bm25(&index, "deploy"), ["/1", "/0"]);
+	}
+
+	#[test]
+	fn a_term_of_few_documents_counts_more() {
+		let index = counted_index(
+			&[50, 50, 50, 50],
+			&[
+				(
+					"common",
+					&[
+						(0, 3, Place::Body),
+						(2, 1, Place::Body),
+						(3, 1, Place::Body),
+					],
+				),
+				("rare", &[(1, 1, Place::Body)]),
+			],
+		);
+		assert_eq!(bm25(&index, "common rare")[..2], ["/1", "/0"]);
+	}
+
+	/// The number of closely matched terms is not a key of this order. One
+	/// rare word that a page holds many times counts more than two words
+	/// that almost each page holds.
+	#[test]
+	fn bm25_has_no_key_for_the_matched_terms() {
+		let most = |skip: usize| -> Vec<(usize, u32, Place)> {
+			(1..10)
+				.filter(|document| *document != skip)
+				.map(|document| (document, 1, Place::Body))
+				.collect()
+		};
+		let (beta, gamma) = (most(8), most(9));
+		let index = counted_index(
+			&[50; 10],
+			&[
+				("alpha", &[(0, 8, Place::Body)]),
+				("beta", &beta),
+				("gamma", &gamma),
+			],
+		);
+		let results = crate::search_ranked(&index, "alpha beta gamma", 10, Ranking::Bm25).unwrap();
+		assert_eq!(results[0].document.href, "/0");
+		assert_eq!(results[0].matched_terms, 1);
+		assert_eq!(results[1].matched_terms, 2);
+
+		let results =
+			crate::search_ranked(&index, "alpha beta gamma", 10, Ranking::MatchedTerms).unwrap();
+		assert_eq!(results[0].document.href, "/1");
+		assert_eq!(results[0].matched_terms, 2);
+	}
+
+	/// The case of `the_number_of_matched_terms_comes_first`, with no key
+	/// for the matched terms: the page that holds each word of the query
+	/// still comes before the page with one explicit keyword.
+	#[test]
+	fn bm25_puts_each_word_of_the_query_before_one_strong_keyword() {
+		let index = ranking_index(
+			2,
+			&[
+				("admin", &[(0, 100)]),
+				("budget", &[(1, 2)]),
+				("save", &[(1, 2)]),
+			],
+		);
+		let results = crate::search_ranked(&index, "admin save budget", 10, Ranking::Bm25).unwrap();
+		assert_eq!(results[0].document.href, "/1");
+		assert_eq!(results[0].matched_terms, 2);
+		assert_eq!(results[1].document.href, "/0");
+		assert_eq!(results[1].matched_terms, 1);
+		assert!(
+			results[0].score > results[1].score,
+			"the score gives the order"
+		);
+	}
+
+	/// The case of `a_weak_match_adds_to_the_score_and_not_to_the_matched_terms`:
+	/// the short words of a question start the keywords of a page that is
+	/// not on the topic. A match that is not close counts for a quarter, so
+	/// the page on `hot` and `reload` comes first.
+	#[test]
+	fn bm25_puts_the_topic_before_the_weak_matches_of_a_question() {
+		let index = ranking_index(
+			2,
+			&[
+				("docs", &[(0, 90)]),
+				("enabled", &[(0, 90)]),
+				("hot", &[(0, 4), (1, 4)]),
+				("index", &[(0, 90)]),
+				("reload", &[(1, 4)]),
+				("theme", &[(0, 90)]),
+			],
+		);
+		assert_eq!(bm25(&index, "do I the hot reload")[0], "/1");
+		// With `enable`, document 0 has a close match in its title too.
+		assert_eq!(bm25(&index, "do I enable the hot reload")[0], "/0");
+	}
+
+	/// The checks of `short_words_and_function_word_titles_stay_findable`
+	/// that an order can change.
+	#[test]
+	fn bm25_finds_an_author_keyword_before_a_title_word() {
+		let mut tagged = page("/vs", "Editor", "Ein Werkzeug.");
+		tagged.keywords = Some(vec!["vs".to_string(), "Über".to_string()]);
+		let index = crate::build_index_with_config(
+			vec![
+				page("/uns", "Über uns", "Wir sind ein kleines Team."),
+				page("/ki", "Werkzeuge", "Wir arbeiten mit KI."),
+				tagged,
+			],
+			&german(),
+		)
+		.unwrap();
+		assert_eq!(bm25(&index, "Über")[0], "/vs", "an author keyword");
+		assert_eq!(bm25(&index, "Über uns")[0], "/uns");
+		assert_eq!(bm25(&index, "KI"), ["/ki"]);
+	}
+
+	/// The two rankings find the same documents. Only the order differs.
+	#[test]
+	fn the_two_rankings_find_the_same_documents() {
+		let index = crate::build_index_with_config(many_documents(), &full_text(true)).unwrap();
+		for query in [
+			"scheduler",
+			"pod 7",
+			"kubelet status",
+			"contrllers",
+			"sched",
+		] {
+			let mut keyword: Vec<String> =
+				crate::search_ranked(&index, query, 1000, Ranking::MatchedTerms)
+					.unwrap()
+					.into_iter()
+					.map(|hit| hit.document.href)
+					.collect();
+			let mut counted = crate::search_ranked(&index, query, 1000, Ranking::Bm25)
+				.unwrap()
+				.into_iter()
+				.map(|hit| hit.document.href)
+				.collect::<Vec<_>>();
+			assert!(!keyword.is_empty(), "{query}");
+			keyword.sort();
+			counted.sort();
+			assert_eq!(keyword, counted, "{query}");
+		}
+	}
+
+	/// The full score of a search, to the last bit: a browser must give
+	/// the same numbers as a server.
+	#[test]
+	fn the_bm25_scores_are_the_same_on_each_target() {
+		let index = crate::build_index_with_config(many_documents(), &full_text(true)).unwrap();
+		let results =
+			crate::search_ranked(&index, "the scheduler places pod 7", 5, Ranking::Bm25).unwrap();
+		let scores: Vec<(String, u32)> = results
+			.into_iter()
+			.map(|hit| (hit.document.href, hit.score.to_bits()))
+			.collect();
+		let expected: Vec<(String, u32)> = SCORES
+			.iter()
+			.map(|(href, bits)| (href.to_string(), *bits))
+			.collect();
+		assert_eq!(scores, expected);
+	}
+
+	const SCORES: [(&str, u32); 5] = [
+		("/page/7", 1_090_475_402),
+		("/page/70", 1_067_473_980),
+		("/page/71", 1_067_473_980),
+		("/page/72", 1_067_473_980),
+		("/page/73", 1_067_473_980),
+	];
 }

@@ -144,7 +144,8 @@ flowchart LR
    - Assigns relevance scores based on keyword source (metadata > title > body)
    - Builds an FST mapping keywords to document indices
    - Compresses all document strings using FSST
-   - Serializes the index using Postcard (binary format)
+   - Counts each keyword in the body of each document, and the words of each body
+   - Serializes the index using Postcard (binary format), after a mark with the version of the format
 
 2. **Embedding Phase** (CLI):
    - Parses the pre-compiled WASM module
@@ -173,6 +174,26 @@ A query is split into terms: each word, and the full query, which finds a keywor
 The score uses integers only, so the native library and the WASM module give the same order.
 
 `docfind_core::search` returns the documents. `docfind_core::search_scored` returns each document with its score and its number of closely matched terms. A score has meaning only inside one search.
+
+### A full-text index and the BM25 order
+
+The order above fits an index of the keywords of each page and a query of a few words, as in a search box. A program that asks a question in full words needs more: each word of each page, and an order that reads how often a page holds a word. The library has both. The CLI and the WASM module do not use them.
+
+- **`IndexConfig::full_text`** makes each word of a body a keyword, not only the words that the budgets keep. Stop words and words of one character stay out. The index is larger: about 1.3 times for a site of 1,900 pages.
+- **`IndexConfig::split_names`**, with `full_text`, also makes a keyword of each part of a word that a full stop, a slash, or another mark divides. A search for `state_file` then finds `auth.session.state_file`.
+- **`docfind_core::search_ranked`** with `Ranking::Bm25` uses a BM25 score and no other key. The terms match the keywords as above. Then:
+  - the score of a term grows with the number of times the document holds the keyword, and less in a long document (`k1 = 1.2`, `b = 0.75`);
+  - a title word counts as 3 more occurrences, and an explicit keyword as 5;
+  - a match that is not close counts for a quarter;
+  - a term that few documents hold counts more.
+
+  `Ranking::MatchedTerms` is the order of `search_scored`.
+
+The BM25 score uses integers with 16 binary places, so the native library and a 32-bit target give the same scores. The library does not normalize text: give it the documents and the query in one Unicode form (NFC).
+
+### The format of the index
+
+Each index has the counts and the lengths, with and without `full_text`. Its bytes start with a mark and the version of the format, which is 2. An index of version 0.5 has no mark. This version refuses such an index, and version 0.5 refuses an index of this version: build the index again when you change the version of the library. The files of a browser (`docfind_bg.wasm` with its index) always come from one version.
 
 ## Dependencies
 
